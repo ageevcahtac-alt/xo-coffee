@@ -1,0 +1,110 @@
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# One deploy at a time; a queued run waits instead of racing the server.
+concurrency:
+  group: deploy-xostore-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DEPLOY_TARGET: root@147.45.102.186
+  APP_DIR: /opt/xo-store
+
+jobs:
+  deploy:
+    name: Deploy store to 147.45.102.186
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Set up SSH (key + known_hosts from secrets)
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          ssh-add ~/.ssh/deploy_key
+
+      - name: Sync repo on server (/opt/xo-store)
+        run: |
+          ssh "$DEPLOY_TARGET" 'bash -s' <<EOF
+            set -euo pipefail
+            if [ -d "$APP_DIR/.git" ]; then
+              cd "$APP_DIR"
+              git fetch origin
+              git reset --hard origin/master
+            else
+              git clone https://github.com/ageevcahtac-alt/xo-coffee.git "$APP_DIR"
+              cd "$APP_DIR"
+            fi
+            git log --oneline -1
+          EOF
+
+      - name: Write .env.production on server (umask 077, values not logged)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ADMIN_INTEGRATION_URL: ${{ secrets.ADMIN_INTEGRATION_URL }}
+          ADMIN_INTEGRATION_SECRET: ${{ secrets.ADMIN_INTEGRATION_SECRET }}
+        run: |
+          umask 077
+          tmpfile="$(mktemp)"
+          {
+            printf 'DOMAIN=%s\n' "xocoffee.ru"
+            printf 'COFFEE_PASSPORT_PUBLIC_BASE_URL=%s\n' "https://coffeepassport.ru"
+            printf 'CATALOG_SNAPSHOT_PATH=%s\n' "/data/catalog-snapshot.json"
+            printf 'TELEGRAM_BOT_TOKEN=%s\n' "$TELEGRAM_BOT_TOKEN"
+            printf 'TELEGRAM_CHAT_ID=%s\n' "$TELEGRAM_CHAT_ID"
+            printf 'ADMIN_INTEGRATION_URL=%s\n' "$ADMIN_INTEGRATION_URL"
+            printf 'ADMIN_INTEGRATION_SECRET=%s\n' "$ADMIN_INTEGRATION_SECRET"
+          } > "$tmpfile"
+          ssh "$DEPLOY_TARGET" "umask 077 && cat > '$APP_DIR/.env.production' && chmod 600 '$APP_DIR/.env.production'" < "$tmpfile"
+          rm -f "$tmpfile"
+          echo ".env.production written (values hidden)"
+
+      - name: Build and start stack (docker compose -p xostore up -d --build)
+        timeout-minutes: 25
+        run: |
+          ssh "$DEPLOY_TARGET" "cd '$APP_DIR' && docker compose -p xostore up -d --build"
+
+      - name: Health check http://127.0.0.1:3100/ (up to ~3 min)
+        run: |
+          ssh "$DEPLOY_TARGET" 'bash -s' <<EOF
+            set -euo pipefail
+            for i in \$(seq 1 36); do
+              code="\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/ || true)"
+              if [ "\$code" = "200" ]; then
+                echo "Health check OK on attempt \$i (HTTP \$code)"
+                exit 0
+              fi
+              echo "attempt \$i/36: HTTP \$code — retry in 5s"
+              sleep 5
+            done
+            echo "Health check FAILED after ~3 minutes; last 100 log lines:" >&2
+            cd "$APP_DIR"
+            docker compose -p xostore logs --tail 100
+            exit 1
+          EOF
+
+      - name: Verify deployment (docker ps + curl -I)
+        run: |
+          ssh "$DEPLOY_TARGET" 'bash -s' <<'EOF'
+            set -euo pipefail
+            docker ps --filter "name=xostore" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+            echo "---"
+            curl -sI http://127.0.0.1:3100/ | head -5
+          EOF
